@@ -3083,3 +3083,75 @@ func TestVaultDynamicSecretReconciler_vaultClientCallback_BlocksOnFullSourceCh(t
 	assert.Equal(t, instanceCount, received,
 		"all %d matching CRs must be reconciled even with a small SourceCh buffer", instanceCount)
 }
+
+// TestVaultDynamicSecretReconciler_Reconcile_vaultErrorRequeuesIndefinitely is a
+// regression test porting the VaultStaticSecret fix (#1323) to
+// VaultDynamicSecretReconciler: a nil error alongside RequeueAfter is a one-shot
+// delayed retry, and VSO stops reconciling the resource for good if Vault hasn't
+// recovered by the time that timer fires. Both Vault error paths must return the
+// non-nil error so controller-runtime's rate-limiter keeps retrying.
+func TestVaultDynamicSecretReconciler_Reconcile_vaultErrorRequeuesIndefinitely(t *testing.T) {
+	ctx := context.Background()
+	vaultErr := fmt.Errorf("local node not active but active cluster node not found")
+
+	newObj := func() *secretsv1beta1.VaultDynamicSecret {
+		return &secretsv1beta1.VaultDynamicSecret{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", Generation: 1},
+			Spec: secretsv1beta1.VaultDynamicSecretSpec{
+				Mount: "database",
+				Path:  "creds/app",
+				Destination: secretsv1beta1.Destination{
+					Name:   "dest-secret",
+					Create: true,
+				},
+			},
+		}
+	}
+
+	t.Run("ClientFactory.Get error requeues indefinitely", func(t *testing.T) {
+		obj := newObj()
+		secretClient := testutils.NewFakeClientBuilder().WithStatusSubresource(obj).WithObjects(obj).Build()
+		r := &VaultDynamicSecretReconciler{
+			Client:                      secretClient,
+			SecretsClient:               secretClient,
+			ClientFactory:               &reconcileTestClientFactory{err: vaultErr},
+			Recorder:                    record.NewFakeRecorder(10),
+			SyncRegistry:                NewSyncRegistry(),
+			BackOffRegistry:             NewBackOffRegistry(),
+			referenceCache:              NewResourceReferenceCache(),
+			GlobalTransformationOptions: &helpers.GlobalTransformationOptions{},
+		}
+
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+		require.ErrorIs(t, err, vaultErr)
+		assert.Greater(t, result.RequeueAfter, time.Duration(0))
+	})
+
+	t.Run("syncSecret error requeues indefinitely", func(t *testing.T) {
+		obj := newObj()
+		destSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "dest-secret", Namespace: "default"}}
+		secretClient := testutils.NewFakeClientBuilder().
+			WithStatusSubresource(obj).
+			WithObjects(obj, destSecret).
+			Build()
+
+		vClient := &reconcileTestVaultClient{
+			MockRecordingVaultClient: &vault.MockRecordingVaultClient{CheckPaths: true}, // no path configured -> Read fails
+			cacheKey:                 "k8s-test",
+		}
+		r := &VaultDynamicSecretReconciler{
+			Client:                      secretClient,
+			SecretsClient:               secretClient,
+			ClientFactory:               &reconcileTestClientFactory{client: vClient},
+			Recorder:                    record.NewFakeRecorder(10),
+			SyncRegistry:                NewSyncRegistry(),
+			BackOffRegistry:             NewBackOffRegistry(),
+			referenceCache:              NewResourceReferenceCache(),
+			GlobalTransformationOptions: &helpers.GlobalTransformationOptions{},
+		}
+
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+		require.Error(t, err)
+		assert.Greater(t, result.RequeueAfter, time.Duration(0))
+	})
+}
