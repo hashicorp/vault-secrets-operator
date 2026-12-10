@@ -5,12 +5,21 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	secretsv1beta1 "github.com/hashicorp/vault-secrets-operator/api/v1beta1"
+	"github.com/hashicorp/vault-secrets-operator/helpers"
+	"github.com/hashicorp/vault-secrets-operator/internal/testutils"
+	"github.com/hashicorp/vault-secrets-operator/vault"
 )
 
 func Test_computePKIRenewalWindow(t *testing.T) {
@@ -325,4 +334,72 @@ func Test_getPath(t *testing.T) {
 			assert.Equal(t, tt.want, r.getPath(tt.spec))
 		})
 	}
+}
+
+// TestVaultPKISecretReconciler_Reconcile_vaultErrorRequeuesIndefinitely is a
+// regression test porting the VaultStaticSecret fix (#1323) to
+// VaultPKISecretReconciler: a nil error alongside RequeueAfter is a one-shot
+// delayed retry, and VSO stops reconciling the resource for good if Vault
+// hasn't recovered by the time that timer fires. Both Vault error paths must
+// return the non-nil error so controller-runtime's rate-limiter keeps retrying.
+func TestVaultPKISecretReconciler_Reconcile_vaultErrorRequeuesIndefinitely(t *testing.T) {
+	ctx := context.Background()
+	vaultErr := fmt.Errorf("local node not active but active cluster node not found")
+
+	newObj := func() *secretsv1beta1.VaultPKISecret {
+		return &secretsv1beta1.VaultPKISecret{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", Generation: 1},
+			Spec: secretsv1beta1.VaultPKISecretSpec{
+				Mount: "pki",
+				Role:  "app",
+				Destination: secretsv1beta1.Destination{
+					Name:   "dest-secret",
+					Create: true,
+				},
+			},
+		}
+	}
+
+	t.Run("ClientFactory.Get error requeues indefinitely", func(t *testing.T) {
+		obj := newObj()
+		secretClient := testutils.NewFakeClientBuilder().WithStatusSubresource(obj).WithObjects(obj).Build()
+		r := &VaultPKISecretReconciler{
+			Client:                      secretClient,
+			SecretsClient:               secretClient,
+			ClientFactory:               &reconcileTestClientFactory{err: vaultErr},
+			Recorder:                    record.NewFakeRecorder(10),
+			SyncRegistry:                NewSyncRegistry(),
+			BackOffRegistry:             NewBackOffRegistry(),
+			referenceCache:              NewResourceReferenceCache(),
+			GlobalTransformationOptions: &helpers.GlobalTransformationOptions{},
+		}
+
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+		require.ErrorIs(t, err, vaultErr)
+		assert.Greater(t, result.RequeueAfter, time.Duration(0))
+	})
+
+	t.Run("Vault write error requeues indefinitely", func(t *testing.T) {
+		obj := newObj()
+		secretClient := testutils.NewFakeClientBuilder().WithStatusSubresource(obj).WithObjects(obj).Build()
+
+		vClient := &reconcileTestVaultClient{
+			MockRecordingVaultClient: &vault.MockRecordingVaultClient{CheckPaths: true}, // no path configured -> Write fails
+			cacheKey:                 "k8s-test",
+		}
+		r := &VaultPKISecretReconciler{
+			Client:                      secretClient,
+			SecretsClient:               secretClient,
+			ClientFactory:               &reconcileTestClientFactory{client: vClient},
+			Recorder:                    record.NewFakeRecorder(10),
+			SyncRegistry:                NewSyncRegistry(),
+			BackOffRegistry:             NewBackOffRegistry(),
+			referenceCache:              NewResourceReferenceCache(),
+			GlobalTransformationOptions: &helpers.GlobalTransformationOptions{},
+		}
+
+		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+		require.Error(t, err)
+		assert.Greater(t, result.RequeueAfter, time.Duration(0))
+	})
 }

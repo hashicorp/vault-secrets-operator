@@ -182,9 +182,11 @@ func (r *VaultPKISecretReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err != nil {
 		o.Status.Error = consts.ReasonK8sClientError
 		logger.Error(err, "Get Vault client")
+		// a nil error here would be a one-shot requeue (#1323): if Vault hasn't
+		// recovered by the time it fires, the resource drops off the queue for good.
 		return ctrl.Result{
 			RequeueAfter: computeHorizonWithJitter(requeueDurationOnError),
-		}, nil
+		}, err
 	}
 
 	resp, err := c.Write(ctx, vault.NewWriteRequest(path, o.GetIssuerAPIData(), nil))
@@ -204,9 +206,10 @@ func (r *VaultPKISecretReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 
 		r.SyncRegistry.Add(req.NamespacedName)
+		// see the ClientFactory.Get branch above: must return err, not nil (#1323).
 		return ctrl.Result{
 			RequeueAfter: horizon,
-		}, nil
+		}, err
 	} else {
 		r.BackOffRegistry.Delete(req.NamespacedName)
 	}

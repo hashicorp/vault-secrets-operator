@@ -157,7 +157,9 @@ func (r *VaultDynamicSecretReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err != nil {
 		r.Recorder.Eventf(o, corev1.EventTypeWarning, consts.ReasonVaultClientConfigError,
 			"Failed to get Vault client: %s", err)
-		return ctrl.Result{RequeueAfter: computeHorizonWithJitter(requeueDurationOnError)}, nil
+		// a nil error here would be a one-shot requeue (#1323): if Vault hasn't
+		// recovered by the time it fires, the resource drops off the queue for good.
+		return ctrl.Result{RequeueAfter: computeHorizonWithJitter(requeueDurationOnError)}, err
 	}
 
 	// we can ignore the error here, since it was handled above in the Get() call.
@@ -358,9 +360,10 @@ func (r *VaultDynamicSecretReconciler) Reconcile(ctx context.Context, req ctrl.R
 			return ctrl.Result{}, err
 		}
 
+		// see the ClientFactory.Get branch above: must return err, not nil (#1323).
 		return ctrl.Result{
 			RequeueAfter: horizon,
-		}, nil
+		}, err
 	}
 
 	r.BackOffRegistry.Delete(req.NamespacedName)
