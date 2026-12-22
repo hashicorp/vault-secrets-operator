@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -1260,6 +1261,14 @@ func TestVaultDynamicSecretReconciler_isStaticCreds(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "static-cred-before-first-rotation",
+			metaData: &v1beta1.VaultStaticCredsMetaData{
+				RotationPeriod: 300,
+				TTL:            200,
+			},
+			want: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1270,6 +1279,269 @@ func TestVaultDynamicSecretReconciler_isStaticCreds(t *testing.T) {
 			assert.Equalf(t, tt.want, got, "isStaticCreds(%v)", tt.metaData)
 		})
 	}
+}
+
+func TestVaultDynamicSecretReconciler_isStaticCredsResponse(t *testing.T) {
+	tests := []struct {
+		name string
+		data map[string]any
+		want bool
+	}{
+		{
+			name: "rotated-with-rotation-period",
+			data: map[string]any{
+				"last_vault_rotation": "2026-04-21T12:00:00Z",
+				"rotation_period":     600,
+				"ttl":                 540,
+			},
+			want: true,
+		},
+		{
+			name: "before-first-rotation-with-rotation-period",
+			data: map[string]any{
+				"rotation_period": 600,
+				"ttl":             540,
+			},
+			want: true,
+		},
+		{
+			name: "before-first-rotation-with-rotation-schedule",
+			data: map[string]any{
+				"rotation_schedule": "0 0 * * *",
+				"ttl":               540,
+			},
+			want: true,
+		},
+		{
+			name: "before-first-rotation-at-rotation-boundary",
+			data: map[string]any{
+				"rotation_period": 600,
+				"ttl":             0,
+			},
+			want: true,
+		},
+		{
+			name: "static-role-configuration-without-ttl",
+			data: map[string]any{
+				"rotation_period": 600,
+				"username":        "db-user",
+			},
+			want: false,
+		},
+		{
+			name: "dynamic-credentials",
+			data: map[string]any{
+				"username": "db-user",
+				"password": "db-pass",
+			},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := &VaultDynamicSecretReconciler{}
+			meta, err := vaultStaticCredsMetaDataFromData(tt.data)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, r.isStaticCredsResponse(tt.data, meta))
+		})
+	}
+}
+
+// Regression test for static roles created with skip_import_rotation: Vault
+// omits last_vault_rotation until the first rotation. Forced syncs (e.g. after
+// VaultAuth token expiry) must not trigger a rollout restart when the
+// credentials are unchanged, while the first real rotation must.
+func TestVaultDynamicSecretReconciler_Reconcile_staticCredsBeforeFirstRotation(t *testing.T) {
+	t.Parallel()
+
+	for _, allowStaticCreds := range []bool{true, false} {
+		t.Run(fmt.Sprintf("allowStaticCreds=%t", allowStaticCreds), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			f := newStaticCredsFixture(t)
+			unrotated := &vaultResponse{
+				secret: &api.Secret{},
+				data: map[string]any{
+					"rotation_period": 7776000,
+					"ttl":             7775000,
+					"username":        "db-user",
+					"password":        "db-pass",
+				},
+				k8s: f.secretData,
+			}
+
+			obj := &secretsv1beta1.VaultDynamicSecret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "app",
+					Namespace:  "default",
+					UID:        types.UID("vds-app"),
+					Generation: 2,
+				},
+				Spec: secretsv1beta1.VaultDynamicSecretSpec{
+					Mount:            "database",
+					Path:             "static-creds/app",
+					AllowStaticCreds: allowStaticCreds,
+					Destination: secretsv1beta1.Destination{
+						Name:   "app",
+						Create: true,
+					},
+					RolloutRestartTargets: []secretsv1beta1.RolloutRestartTarget{
+						{Kind: "Deployment", Name: "app"},
+					},
+				},
+			}
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "app",
+					Namespace: "default",
+				},
+			}
+
+			secretClient := testutils.NewFakeClientBuilder().
+				WithStatusSubresource(obj).
+				WithObjects(obj, f.hmacKeySecret, deployment).
+				Build()
+			mockClient := &vault.MockRecordingVaultClient{Id: "client-1"}
+			vClient := &reconcileTestVaultClient{
+				MockRecordingVaultClient: mockClient,
+				cacheKey:                 "cache-key",
+			}
+			syncRegistry := NewSyncRegistry()
+			recorder := record.NewFakeRecorder(100)
+			r := &VaultDynamicSecretReconciler{
+				Client:                      secretClient,
+				SecretsClient:               secretClient,
+				ClientFactory:               &reconcileTestClientFactory{client: vClient},
+				HMACValidator:               f.validator,
+				Recorder:                    recorder,
+				SyncRegistry:                syncRegistry,
+				BackOffRegistry:             NewBackOffRegistry(),
+				referenceCache:              NewResourceReferenceCache(),
+				GlobalTransformationOptions: &helpers.GlobalTransformationOptions{},
+			}
+			objKey := client.ObjectKeyFromObject(obj)
+
+			reconcileWith := func(resp vault.Response, forceSync bool) (reconcile.Result, int) {
+				t.Helper()
+				if forceSync {
+					syncRegistry.Add(objKey)
+				}
+				mockClient.ReadResponses = map[string][]vault.Response{
+					"database/static-creds/app": {resp, resp},
+				}
+				result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: objKey})
+				require.NoError(t, err)
+
+				var restarts int
+				for len(recorder.Events) > 0 {
+					if event := <-recorder.Events; strings.Contains(event, vsoconsts.ReasonRolloutRestartTriggered) {
+						restarts++
+					}
+				}
+				return result, restarts
+			}
+
+			// Initial sync.
+			_, _ = reconcileWith(unrotated, false)
+
+			for i := 0; i < 2; i++ {
+				result, restarts := reconcileWith(unrotated, true)
+				assert.Zero(t, restarts, "forced sync %d must not restart unchanged credentials", i)
+				if allowStaticCreds {
+					assert.Greater(t, result.RequeueAfter, 7775000*time.Second,
+						"next sync must be scheduled after the static credentials' TTL")
+				}
+			}
+
+			updated := &secretsv1beta1.VaultDynamicSecret{}
+			require.NoError(t, secretClient.Get(ctx, objKey, updated))
+			assert.Equal(t, f.secretMAC, updated.Status.SecretMAC)
+			assert.Equal(t, int64(7776000), updated.Status.StaticCredsMetaData.RotationPeriod)
+			assert.Zero(t, updated.Status.StaticCredsMetaData.LastVaultRotation)
+
+			rotated := &vaultResponse{
+				secret: &api.Secret{},
+				data: map[string]any{
+					"last_vault_rotation": "2026-04-21T12:00:00Z",
+					"rotation_period":     7776000,
+					"ttl":                 7776000,
+					"username":            "db-user",
+					"password":            "new-db-pass",
+				},
+				k8s: map[string][]byte{
+					"username": []byte("db-user"),
+					"password": []byte("new-db-pass"),
+				},
+			}
+			_, restarts := reconcileWith(rotated, true)
+			assert.Equal(t, 1, restarts, "first rotation must restart the target once")
+
+			dest := &corev1.Secret{}
+			require.NoError(t, secretClient.Get(ctx, objKey, dest))
+			assert.Equal(t, rotated.k8s, dest.Data)
+		})
+	}
+}
+
+// A response that carries only static role configuration (no ttl) must not be
+// treated as static credentials, otherwise syncSecret would wait for a rotation
+// that never happens.
+func TestVaultDynamicSecretReconciler_syncSecret_staticRoleConfigurationIsNotStaticCreds(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f := newStaticCredsFixture(t)
+	obj := &secretsv1beta1.VaultDynamicSecret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "app",
+			Namespace: "default",
+		},
+		Spec: secretsv1beta1.VaultDynamicSecretSpec{
+			Mount:            "database",
+			Path:             "static-roles/app",
+			AllowStaticCreds: true,
+			Destination: secretsv1beta1.Destination{
+				Name:   "app",
+				Create: true,
+			},
+		},
+	}
+	secretClient := testutils.NewFakeClientBuilder().
+		WithObjects(obj, f.hmacKeySecret).
+		Build()
+	configData := map[string][]byte{
+		"username":        []byte("db-user"),
+		"rotation_period": []byte("600"),
+	}
+	vClient := &vault.MockRecordingVaultClient{
+		ReadResponses: map[string][]vault.Response{
+			"database/static-roles/app": {
+				&vaultResponse{
+					secret: &api.Secret{},
+					data: map[string]any{
+						"rotation_period": 600,
+						"username":        "db-user",
+					},
+					k8s: configData,
+				},
+			},
+		},
+	}
+	r := &VaultDynamicSecretReconciler{
+		Client:        secretClient,
+		SecretsClient: secretClient,
+		HMACValidator: f.validator,
+	}
+
+	_, updated, err := r.syncSecret(ctx, vClient, obj, nil, nil)
+	require.NoError(t, err)
+	assert.True(t, updated)
+	assert.Len(t, vClient.Requests, 1, "must not await a static-creds rotation")
+	assert.Empty(t, obj.Status.SecretMAC)
+	assert.Zero(t, obj.Status.StaticCredsMetaData)
 }
 
 func Test_computeRotationTime(t *testing.T) {

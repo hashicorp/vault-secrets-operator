@@ -473,10 +473,32 @@ func (r *VaultDynamicSecretReconciler) isRenewableLease(secretLease *secretsv1be
 	return renewable
 }
 
+// isStaticCreds reports whether meta, as stored in the resource's status, describes
+// static credentials. Status metadata is only persisted after
+// isStaticCredsResponse has accepted the Vault response, so the rotation
+// configuration alone is sufficient here.
 func (r *VaultDynamicSecretReconciler) isStaticCreds(meta *secretsv1beta1.VaultStaticCredsMetaData) bool {
 	// the ldap and database engines have minimum rotation period of 5s, requiring a
 	// minimum of 1s should be okay here.
-	return meta.LastVaultRotation > 0 && (meta.RotationPeriod >= 1 || meta.RotationSchedule != "")
+	return meta.RotationPeriod >= 1 || meta.RotationSchedule != ""
+}
+
+// isStaticCredsResponse reports whether a Vault response contains static
+// credentials. Vault omits last_vault_rotation until a static role's first
+// rotation (e.g. roles created with skip_import_rotation), so the presence of a
+// ttl field is accepted instead. Requiring ttl excludes responses that only carry
+// rotation configuration, such as static role definitions.
+func (r *VaultDynamicSecretReconciler) isStaticCredsResponse(data map[string]any, meta *secretsv1beta1.VaultStaticCredsMetaData) bool {
+	if !r.isStaticCreds(meta) {
+		return false
+	}
+
+	if meta.LastVaultRotation > 0 {
+		return true
+	}
+
+	ttl, ok := data["ttl"]
+	return ok && ttl != nil
 }
 
 // doVault performs a Vault request based on the VaultDynamicSecret's spec.
@@ -597,7 +619,7 @@ func (r *VaultDynamicSecretReconciler) syncSecret(ctx context.Context, c vault.C
 	}
 
 	// Determine if this is a static credentials secret
-	isStaticCredsSecret := r.isStaticCreds(staticCredsMeta)
+	isStaticCredsSecret := r.isStaticCredsResponse(resp.Data(), staticCredsMeta)
 
 	// Use HMAC-based drift detection for static credentials
 	if isStaticCredsSecret {
@@ -643,7 +665,7 @@ func (r *VaultDynamicSecretReconciler) awaitVaultSecretRotation(ctx context.Cont
 
 	// if we are not handling static creds or the rotation schedule is not set, then
 	// we can return early.
-	if !r.isStaticCreds(staticCredsMeta) {
+	if !r.isStaticCredsResponse(respData, staticCredsMeta) {
 		return staticCredsMeta, resp, nil
 	}
 
