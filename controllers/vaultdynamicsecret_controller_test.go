@@ -1544,6 +1544,130 @@ func TestVaultDynamicSecretReconciler_syncSecret_staticRoleConfigurationIsNotSta
 	assert.Zero(t, obj.Status.StaticCredsMetaData)
 }
 
+// Static creds metadata left in the status by an earlier sync must be cleared
+// once the Vault response no longer contains static credentials. Otherwise the
+// stale metadata drives the rollout-restart decision and the post-sync horizon.
+func TestVaultDynamicSecretReconciler_Reconcile_clearsStaleStaticCredsMetaData(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		path       string
+		staleMeta  secretsv1beta1.VaultStaticCredsMetaData
+		vaultData  map[string]any
+		secretData map[string][]byte
+	}{
+		{
+			// Status persisted by VSO < v1.6.0, which recorded static creds metadata
+			// for any response when allowStaticCreds was set.
+			name: "static-role-configuration-synced-by-older-vso",
+			path: "database/static-roles/app",
+			staleMeta: secretsv1beta1.VaultStaticCredsMetaData{
+				RotationPeriod: 600,
+			},
+			vaultData: map[string]any{
+				"rotation_period": 600,
+				"username":        "db-user",
+			},
+			secretData: map[string][]byte{
+				"username":        []byte("db-user"),
+				"rotation_period": []byte("600"),
+			},
+		},
+		{
+			// The VDS previously synced database static creds and now points to a
+			// path whose response carries no rotation metadata.
+			name: "path-changed-to-secret-without-rotation-metadata",
+			path: "aws/static-creds/app",
+			staleMeta: secretsv1beta1.VaultStaticCredsMetaData{
+				LastVaultRotation: nowFunc().Unix() - 60,
+				RotationPeriod:    600,
+				TTL:               540,
+			},
+			vaultData: map[string]any{
+				"access_key": "AKIA",
+				"secret_key": "secret",
+			},
+			secretData: map[string][]byte{
+				"access_key": []byte("AKIA"),
+				"secret_key": []byte("secret"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			f := newStaticCredsFixture(t)
+			mount, path, _ := strings.Cut(tt.path, "/")
+			obj := &secretsv1beta1.VaultDynamicSecret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "app",
+					Namespace:  "default",
+					UID:        types.UID("vds-app"),
+					Generation: 2,
+				},
+				Spec: secretsv1beta1.VaultDynamicSecretSpec{
+					Mount:            mount,
+					Path:             path,
+					AllowStaticCreds: true,
+					Destination: secretsv1beta1.Destination{
+						Name:   "app",
+						Create: true,
+					},
+				},
+				Status: secretsv1beta1.VaultDynamicSecretStatus{
+					LastGeneration:      1,
+					StaticCredsMetaData: tt.staleMeta,
+				},
+			}
+
+			secretClient := testutils.NewFakeClientBuilder().
+				WithStatusSubresource(obj).
+				WithObjects(obj, f.hmacKeySecret).
+				Build()
+			mockClient := &vault.MockRecordingVaultClient{
+				Id: "client-1",
+				ReadResponses: map[string][]vault.Response{
+					tt.path: {
+						&vaultResponse{
+							secret: &api.Secret{},
+							data:   tt.vaultData,
+							k8s:    tt.secretData,
+						},
+					},
+				},
+			}
+			r := &VaultDynamicSecretReconciler{
+				Client:        secretClient,
+				SecretsClient: secretClient,
+				ClientFactory: &reconcileTestClientFactory{client: &reconcileTestVaultClient{
+					MockRecordingVaultClient: mockClient,
+					cacheKey:                 "cache-key",
+				}},
+				HMACValidator:               f.validator,
+				Recorder:                    record.NewFakeRecorder(100),
+				SyncRegistry:                NewSyncRegistry(),
+				BackOffRegistry:             NewBackOffRegistry(),
+				referenceCache:              NewResourceReferenceCache(),
+				GlobalTransformationOptions: &helpers.GlobalTransformationOptions{},
+			}
+			objKey := client.ObjectKeyFromObject(obj)
+
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: objKey})
+			require.NoError(t, err)
+			assert.Zero(t, result.RequeueAfter,
+				"stale static creds metadata must not schedule the next sync")
+
+			updated := &secretsv1beta1.VaultDynamicSecret{}
+			require.NoError(t, secretClient.Get(ctx, objKey, updated))
+			assert.Zero(t, updated.Status.StaticCredsMetaData)
+		})
+	}
+}
+
 func Test_computeRotationTime(t *testing.T) {
 	// time without nanos, for ease of comparison
 	then := time.Unix(nowFunc().Unix(), 0)

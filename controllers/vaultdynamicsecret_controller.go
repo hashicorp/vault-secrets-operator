@@ -475,8 +475,8 @@ func (r *VaultDynamicSecretReconciler) isRenewableLease(secretLease *secretsv1be
 
 // isStaticCreds reports whether meta, as stored in the resource's status, describes
 // static credentials. Status metadata is only persisted after
-// isStaticCredsResponse has accepted the Vault response, so the rotation
-// configuration alone is sufficient here.
+// isStaticCredsResponse has accepted the Vault response, and is cleared by
+// syncSecret otherwise, so the rotation configuration alone is sufficient here.
 func (r *VaultDynamicSecretReconciler) isStaticCreds(meta *secretsv1beta1.VaultStaticCredsMetaData) bool {
 	// the ldap and database engines have minimum rotation period of 5s, requiring a
 	// minimum of 1s should be okay here.
@@ -631,6 +631,10 @@ func (r *VaultDynamicSecretReconciler) syncSecret(ctx context.Context, c vault.C
 		if macsEqual {
 			return secretLease, false, nil
 		}
+	} else {
+		// Clear metadata persisted by an earlier sync (e.g. before a path change),
+		// since isStaticCreds() relies on the status reflecting the latest response.
+		o.Status.StaticCredsMetaData = secretsv1beta1.VaultStaticCredsMetaData{}
 	}
 
 	if err := helpers.SyncSecret(ctx, r.Client, o, data); err != nil {
