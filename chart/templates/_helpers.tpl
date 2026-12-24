@@ -509,7 +509,8 @@ and user-defined volumes do not conflict with it.
 {{- $volumes = append $volumes $podinfoVolume -}}
 {{- range .Values.controller.manager.volumes -}}
 {{- if ne .name "podinfo" -}}
-{{- $volumes = append $volumes . -}}
+{{- /* mountPath and readOnly configure the volumeMount, they are not valid volume fields. */ -}}
+{{- $volumes = append $volumes (omit . "mountPath" "readOnly") -}}
 {{- end -}}
 {{- end -}}
 {{- $volumes | toYaml -}}

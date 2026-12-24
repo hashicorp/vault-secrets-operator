@@ -1647,6 +1647,39 @@ load _helpers
   [ "${actual}" = "true" ]
 }
 
+@test "controller/Deployment: volumeMount fields are omitted from volumes" {
+  cd `chart_dir`
+  local object
+  object=$(helm template \
+    -s templates/deployment.yaml \
+    --set 'controller.manager.volumes[0].name=my-secret' \
+    --set 'controller.manager.volumes[0].secret.secretName=test-secret' \
+    --set 'controller.manager.volumes[0].secret.defaultMode=0400' \
+    --set 'controller.manager.volumes[0].mountPath=/vault/secrets' \
+    --set 'controller.manager.volumes[0].readOnly=true' \
+    . | tee /dev/stderr |
+    yq 'select(.kind == "Deployment" and .metadata.labels."control-plane" == "controller-manager") | .spec.template.spec.volumes' | tee /dev/stderr)
+
+  # Should have 2 volumes: podinfo + my-secret
+  local actual
+  actual=$(echo "$object" | yq '. | length' | tee /dev/stderr)
+  [ "${actual}" = "2" ]
+
+  # The volume source must be preserved
+  actual=$(echo "$object" | yq '.[1].name' | tee /dev/stderr)
+  [ "${actual}" = "my-secret" ]
+  actual=$(echo "$object" | yq '.[1].secret.secretName' | tee /dev/stderr)
+  [ "${actual}" = "test-secret" ]
+  actual=$(echo "$object" | yq '.[1].secret.defaultMode' | tee /dev/stderr)
+  [ "${actual}" = "0400" ]
+
+  # mountPath and readOnly are volumeMount fields and are not valid on a volume
+  actual=$(echo "$object" | yq '.[1].mountPath' | tee /dev/stderr)
+  [ "${actual}" = "null" ]
+  actual=$(echo "$object" | yq '.[1].readOnly' | tee /dev/stderr)
+  [ "${actual}" = "null" ]
+}
+
 @test "controller/Deployment: can add multiple volumes" {
   cd `chart_dir`
   local object
