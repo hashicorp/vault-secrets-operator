@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,17 +29,6 @@ import (
 	"github.com/hashicorp/vault-secrets-operator/vault"
 )
 
-// TestVaultStaticSecretReconciler_Reconcile is a regression test for the
-// HA-failover bug where VSO permanently stopped reconciling a VaultStaticSecret
-// after a transient Vault error ("local node not active but active cluster node
-// not found").
-//
-// Root cause: both error paths previously returned
-// `ctrl.Result{RequeueAfter: horizon}, nil`. Once the RequeueAfter timer fired
-// without Vault recovering, the resource fell out of the work queue permanently.
-//
-// Fix: return the non-nil error so controller-runtime's rate-limiter keeps the
-// resource enqueued and retries indefinitely until Vault recovers.
 func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 	t.Parallel()
 
@@ -52,8 +42,6 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 		preConditions []metav1.Condition
 		// hmacEnabled, when true, enables HMAC secret data on the VSS spec.
 		hmacEnabled bool
-		// wantErr is the expected reconcile error (nil = success).
-		wantErr error
 		// wantRequeueAfter, when true, asserts result.RequeueAfter > 0.
 		wantRequeueAfter bool
 		// wantConditionStatus is the expected SecretSynced condition status.
@@ -62,20 +50,14 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 		wantConditionReason string
 	}{
 		{
-			// ClientFactory.Get fails — Vault auth / login unreachable during HA failover.
-			// The reconciler must return the error so controller-runtime keeps the
-			// resource in the rate-limiter queue for indefinite retry.
-			name:                "clientFactory.Get error requeues indefinitely",
+			name:                "clientFactory.Get error schedules a retry",
 			factory:             &reconcileTestClientFactory{err: vaultErr},
-			wantErr:             vaultErr,
 			wantRequeueAfter:    true,
 			wantConditionStatus: metav1.ConditionFalse,
 			wantConditionReason: "Synced",
 		},
 		{
-			// Client.Read fails — Vault returned 500 from a non-leader node.
-			// Same requirement: error must propagate so the rate-limiter retries.
-			name: "client.Read error requeues indefinitely",
+			name: "client.Read error schedules a retry",
 			factory: &reconcileTestClientFactory{
 				client: &reconcileTestVaultClient{
 					MockRecordingVaultClient: &vault.MockRecordingVaultClient{
@@ -84,7 +66,6 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 					cacheKey: "k8s-test",
 				},
 			},
-			wantErr:             assert.AnError, // any non-nil error
 			wantRequeueAfter:    true,
 			wantConditionStatus: metav1.ConditionFalse,
 			wantConditionReason: "Synced",
@@ -109,7 +90,6 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 					LastTransitionTime: metav1.Now(),
 				},
 			},
-			wantErr:             nil,
 			wantRequeueAfter:    false, // no RefreshAfter set → RequeueAfter=0 on success
 			wantConditionStatus: metav1.ConditionTrue,
 			wantConditionReason: "Synced",
@@ -127,7 +107,6 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 					cacheKey:                 "k8s-test",
 				},
 			},
-			wantErr:             nil,
 			wantRequeueAfter:    true,
 			wantConditionStatus: metav1.ConditionTrue,
 			wantConditionReason: "Synced",
@@ -203,19 +182,12 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 				result, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: objKey})
 			}
 
-			if tt.wantErr != nil {
-				if tt.wantErr == assert.AnError {
-					require.Error(t, err, "expected a non-nil error to keep resource in the rate-limiter queue")
-				} else {
-					require.ErrorIs(t, err, tt.wantErr)
-				}
-			} else {
-				require.NoError(t, err)
-			}
-
+			// controller-runtime ignores RequeueAfter when an error is returned.
+			require.NoError(t, err)
 			if tt.wantRequeueAfter {
-				assert.Greater(t, result.RequeueAfter.Nanoseconds(), int64(0),
-					"RequeueAfter must be set so the resource is retried")
+				assert.Positive(t, result.RequeueAfter)
+			} else {
+				assert.Zero(t, result.RequeueAfter)
 			}
 
 			// Verify SecretSynced condition.
@@ -227,6 +199,67 @@ func TestVaultStaticSecretReconciler_Reconcile(t *testing.T) {
 			assert.Equal(t, tt.wantConditionReason, cond.Reason)
 		})
 	}
+}
+
+func TestVaultStaticSecretReconciler_Reconcile_readBackoff(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	obj := &secretsv1beta1.VaultStaticSecret{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", Generation: 1},
+		Spec: secretsv1beta1.VaultStaticSecretSpec{
+			VaultStaticSecretCommon: secretsv1beta1.VaultStaticSecretCommon{
+				Type: vsoconsts.KVSecretTypeV1, Mount: "secret", Path: "app/config",
+			},
+			Destination: secretsv1beta1.Destination{Name: "dest-secret", Create: true},
+		},
+	}
+	k8sClient := testutils.NewFakeClientBuilder().WithStatusSubresource(obj).WithObjects(obj).Build()
+	mock := &vault.MockRecordingVaultClient{CheckPaths: true}
+	r := &VaultStaticSecretReconciler{
+		Client:        k8sClient,
+		SecretsClient: k8sClient,
+		ClientFactory: &reconcileTestClientFactory{client: &reconcileTestVaultClient{
+			MockRecordingVaultClient: mock,
+			cacheKey:                 "k8s-test",
+		}},
+		SecretDataBuilder:    helpers.NewSecretsDataBuilder(),
+		Recorder:             record.NewFakeRecorder(10),
+		referenceCache:       NewResourceReferenceCache(),
+		eventWatcherRegistry: newEventWatcherRegistry(),
+		BackOffRegistry: NewBackOffRegistry(
+			backoff.WithInitialInterval(2*time.Second),
+			backoff.WithMultiplier(2),
+			backoff.WithMaxInterval(5*time.Second),
+			backoff.WithRandomizationFactor(0),
+			backoff.WithMaxElapsedTime(0),
+		),
+	}
+
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	check := func(delay time.Duration, synced metav1.ConditionStatus) {
+		t.Helper()
+		result, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, delay, result.RequeueAfter)
+
+		var current secretsv1beta1.VaultStaticSecret
+		require.NoError(t, k8sClient.Get(ctx, req.NamespacedName, &current))
+		cond := findVSSCondition(current.Status.Conditions, vsoconsts.TypeSecretSynced)
+		require.NotNil(t, cond)
+		assert.Equal(t, synced, cond.Status)
+	}
+
+	// Retries continue at the configured maximum throughout a Vault outage.
+	for _, delay := range []time.Duration{2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second} {
+		check(delay, metav1.ConditionFalse)
+	}
+
+	// A successful read without a spec change resets the next failure's delay.
+	mock.CheckPaths = false
+	check(0, metav1.ConditionTrue)
+	mock.CheckPaths = true
+	check(2*time.Second, metav1.ConditionFalse)
 }
 
 // findVSSCondition returns the first condition with the given type, or nil.

@@ -106,7 +106,7 @@ func (r *VaultStaticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			return ctrl.Result{}, statusErr
 		}
 
-		return ctrl.Result{RequeueAfter: horizon}, err
+		return ctrl.Result{RequeueAfter: horizon}, nil
 	}
 
 	destExists, _ := helpers.CheckSecretExists(ctx, r.Client, o)
@@ -195,7 +195,7 @@ func (r *VaultStaticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			return ctrl.Result{}, statusErr
 		}
 
-		return ctrl.Result{RequeueAfter: horizon}, err
+		return ctrl.Result{RequeueAfter: horizon}, nil
 	} else {
 		r.BackOffRegistry.Delete(req.NamespacedName)
 	}
