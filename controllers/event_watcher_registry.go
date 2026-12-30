@@ -25,6 +25,9 @@ type eventWatcherMeta struct {
 	// LastEventType is the resolved event type used when subscribing.
 	// This ensures unwatch can target the same websocket key used for subscribe.
 	LastEventType vault.EventType
+	// LastPaths are the Vault event paths that were subscribed to. Only set for
+	// VaultStaticSecret, where a single resource can sync multiple secrets.
+	LastPaths []string
 }
 
 // eventWatcherRegistry - registry for keeping track of running event watcher

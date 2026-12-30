@@ -1133,7 +1133,7 @@ _Appears in:_
 
 
 
-
+VaultStaticSecretCollectable defines a static secret that is included in a CSISecrets resource.
 
 
 
@@ -1211,6 +1211,10 @@ _Appears in:_
 | `path` _string_ | Path of the secret in Vault, corresponds to the `path` parameter for:<br />kv-v1: https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v1#read-secret<br />kv-v2: https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v2#read-secret-version |  |  |
 | `version` _integer_ | Version of the secret to fetch. Only valid for type kv-v2. Corresponds to version query parameter:<br />https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v2#version<br />This field should normally be omitted, unless you want to lock the sync to a specific version of the secret and ignore updates. |  | Minimum: 0 <br /> |
 | `type` _string_ | Type of the Vault static secret |  | Enum: [kv-v1 kv-v2] <br /> |
+| `paths` _string array_ | Paths of the secrets in Vault to merge into the destination Secret. All<br />paths are read from Mount. The sync fails if any one of the paths cannot be<br />read, or does not contain any data. Mutually exclusive with Path and<br />PathPrefix.<br />The order is significant when KeyConflict is set to `Overwrite`. |  | MaxItems: 200 <br />items:MinLength: 1 <br /> |
+| `pathPrefix` _string_ | PathPrefix is a folder in Vault. All secrets found directly under it are<br />merged into the destination Secret. Set Recursive to include its sub-folders.<br />Use `/` for the root of Mount. Requires RefreshAfter, since that is how newly<br />added secrets are discovered. The Vault policy must grant the `list`<br />capability on `<mount>/metadata/<pathPrefix>/*` for kv-v2, or<br />`<mount>/<pathPrefix>/*` for kv-v1, in addition to `read` on the secrets.<br />At most 200 secrets, and 10 levels of folders are supported.<br />Mutually exclusive with Path and Paths. |  |  |
+| `recursive` _boolean_ | Recursive includes the secrets from all sub-folders of PathPrefix. |  |  |
+| `keyConflict` _string_ | KeyConflict controls how the keys of multiple secrets are merged. Only<br />applies to Paths and PathPrefix.<br />`Error`: the sync fails if the same key is found in more than one secret.<br />`Overwrite`: the value from the last of Paths that contains the key is used.<br />Not supported with PathPrefix, since the order of its secrets depends on their<br />names, any new secret could unexpectedly replace the value of another.<br />`Prefix`: all keys are prefixed with the path of their secret, relative to<br />PathPrefix if set. Any characters that are not valid in a Secret's key are<br />replaced by `_`, e.g. the key `password` from `app/db` becomes<br />`app_db_password`.<br />Templates are rendered from the merged keys, `.Metadata` is always empty for<br />Paths and PathPrefix.<br />Defaults to `Error`. |  | Enum: [Error Overwrite Prefix] <br /> |
 
 
 
