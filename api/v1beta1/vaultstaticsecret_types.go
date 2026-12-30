@@ -8,6 +8,11 @@ import (
 )
 
 // VaultStaticSecretSpec defines the desired state of VaultStaticSecret
+// +kubebuilder:validation:XValidation:rule="[has(self.path) && size(self.path) > 0, has(self.paths) && size(self.paths) > 0, has(self.pathPrefix) && size(self.pathPrefix) > 0].filter(x, x).size() <= 1",message="path, paths, and pathPrefix are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.version) || self.version == 0 || ((!has(self.paths) || size(self.paths) == 0) && (!has(self.pathPrefix) || size(self.pathPrefix) == 0))",message="version is only supported with path"
+// +kubebuilder:validation:XValidation:rule="!has(self.pathPrefix) || size(self.pathPrefix) == 0 || (has(self.refreshAfter) && size(self.refreshAfter) > 0)",message="refreshAfter is required with pathPrefix"
+// +kubebuilder:validation:XValidation:rule="!has(self.recursive) || !self.recursive || (has(self.pathPrefix) && size(self.pathPrefix) > 0)",message="recursive is only supported with pathPrefix"
+// +kubebuilder:validation:XValidation:rule="!has(self.keyConflict) || self.keyConflict != 'Overwrite' || !has(self.pathPrefix) || size(self.pathPrefix) == 0",message="keyConflict Overwrite is only supported with paths"
 type VaultStaticSecretSpec struct {
 	// VaultAuthRef to the VaultAuth resource, can be prefixed with a namespace,
 	// eg: `namespaceA/vaultAuthRefB`. If no namespace prefix is provided it will default to the
@@ -41,6 +46,42 @@ type VaultStaticSecretSpec struct {
 	SyncConfig *SyncConfig `json:"syncConfig,omitempty"`
 
 	VaultStaticSecretCommon `json:",inline"`
+
+	// Paths of the secrets in Vault to merge into the destination Secret. All
+	// paths are read from Mount. The sync fails if any one of the paths cannot be
+	// read, or does not contain any data. Mutually exclusive with Path and
+	// PathPrefix.
+	// The order is significant when KeyConflict is set to `Overwrite`.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=200
+	// +kubebuilder:validation:items:MinLength=1
+	Paths []string `json:"paths,omitempty"`
+	// PathPrefix is a folder in Vault. All secrets found directly under it are
+	// merged into the destination Secret. Set Recursive to include its sub-folders.
+	// Use `/` for the root of Mount. Requires RefreshAfter, since that is how newly
+	// added secrets are discovered. The Vault policy must grant the `list`
+	// capability on `<mount>/metadata/<pathPrefix>/*` for kv-v2, or
+	// `<mount>/<pathPrefix>/*` for kv-v1, in addition to `read` on the secrets.
+	// At most 200 secrets, and 10 levels of folders are supported.
+	// Mutually exclusive with Path and Paths.
+	PathPrefix string `json:"pathPrefix,omitempty"`
+	// Recursive includes the secrets from all sub-folders of PathPrefix.
+	Recursive bool `json:"recursive,omitempty"`
+	// KeyConflict controls how the keys of multiple secrets are merged. Only
+	// applies to Paths and PathPrefix.
+	// `Error`: the sync fails if the same key is found in more than one secret.
+	// `Overwrite`: the value from the last of Paths that contains the key is used.
+	// Not supported with PathPrefix, since the order of its secrets depends on their
+	// names, any new secret could unexpectedly replace the value of another.
+	// `Prefix`: all keys are prefixed with the path of their secret, relative to
+	// PathPrefix if set. Any characters that are not valid in a Secret's key are
+	// replaced by `_`, e.g. the key `password` from `app/db` becomes
+	// `app_db_password`.
+	// Templates are rendered from the merged keys, `.Metadata` is always empty for
+	// Paths and PathPrefix.
+	// Defaults to `Error`.
+	// +kubebuilder:validation:Enum={Error,Overwrite,Prefix}
+	KeyConflict string `json:"keyConflict,omitempty"`
 }
 
 type VaultStaticSecretCommon struct {
@@ -49,7 +90,8 @@ type VaultStaticSecretCommon struct {
 	// Path of the secret in Vault, corresponds to the `path` parameter for:
 	// kv-v1: https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v1#read-secret
 	// kv-v2: https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v2#read-secret-version
-	Path string `json:"path"`
+	// +optional
+	Path string `json:"path,omitempty"`
 	// Version of the secret to fetch. Only valid for type kv-v2. Corresponds to version query parameter:
 	// https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v2#version
 	// This field should normally be omitted, unless you want to lock the sync to a specific version of the secret and ignore updates.
@@ -60,6 +102,8 @@ type VaultStaticSecretCommon struct {
 	Type string `json:"type"`
 }
 
+// VaultStaticSecretCollectable defines a static secret that is included in a CSISecrets resource.
+// +kubebuilder:validation:XValidation:rule="has(self.path)",message="path is required"
 type VaultStaticSecretCollectable struct {
 	VaultStaticSecretCommon `json:",inline"`
 	// Transformation provides configuration for transforming the secret data before

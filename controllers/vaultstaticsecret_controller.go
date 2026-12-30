@@ -6,9 +6,10 @@ package controllers
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -166,23 +167,21 @@ func (r *VaultStaticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if idx, ok := r.pendingVaultIndex.LoadAndDelete(req.NamespacedName); ok {
 		kvHeaders = http.Header{consts.HeaderVaultIndex: []string{idx.(string)}}
 	}
-	kvReq, err := newKVRequest(o.Spec, kvHeaders)
-	if err != nil {
-		horizon := computeHorizonWithJitter(requeueDurationOnError)
-		r.Recorder.Event(o, corev1.EventTypeWarning, consts.ReasonVaultStaticSecret, err.Error())
-		if err := r.updateStatus(ctx, o, false, newSyncCondition(o, metav1.ConditionFalse, "Failed to sync the secret, horizon=%s, err=%s", horizon, err)); err != nil {
-			return ctrl.Result{}, err
-		}
-
-		return ctrl.Result{
-			RequeueAfter: horizon,
-		}, nil
-	}
-
-	resp, err := c.Read(ctx, kvReq)
+	vaultData, err := readVaultStaticSecretData(ctx, c, o.Spec, kvHeaders)
 	if err != nil {
 		if vault.IsForbiddenError(err) {
 			c.Taint()
+		}
+
+		var configErr *staticSecretConfigError
+		if errors.As(err, &configErr) {
+			horizon := computeHorizonWithJitter(requeueDurationOnError)
+			r.Recorder.Event(o, corev1.EventTypeWarning, consts.ReasonVaultStaticSecret, err.Error())
+			if err := r.updateStatus(ctx, o, false, newSyncCondition(o, metav1.ConditionFalse, "Failed to sync the secret, horizon=%s, err=%s", horizon, err)); err != nil {
+				return ctrl.Result{}, err
+			}
+
+			return ctrl.Result{RequeueAfter: horizon}, nil
 		}
 
 		entry, _ := r.BackOffRegistry.Get(req.NamespacedName)
@@ -200,7 +199,7 @@ func (r *VaultStaticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		r.BackOffRegistry.Delete(req.NamespacedName)
 	}
 
-	data, err := r.SecretDataBuilder.WithVaultData(resp.Data(), resp.Secret().Data, nil, transOption)
+	data, err := r.SecretDataBuilder.WithVaultData(vaultData.data, vaultData.raw, nil, transOption)
 	if err != nil {
 		r.Recorder.Eventf(o, corev1.EventTypeWarning, consts.ReasonSecretDataBuilderError,
 			"Failed to build K8s secret data: %s", err)
@@ -310,7 +309,7 @@ func (r *VaultStaticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if o.Spec.SyncConfig != nil && o.Spec.SyncConfig.InstantUpdates {
 		logger.V(consts.LogLevelDebug).Info("Event watcher enabled")
 		// ensure event watcher is running
-		if err := r.ensureEventWatcher(ctx, o, c); err != nil {
+		if err := r.ensureEventWatcher(ctx, o, c, vaultEventPaths(o.Spec, vaultData.paths)); err != nil {
 			r.Recorder.Eventf(o, corev1.EventTypeWarning, consts.ReasonEventWatcherError, "Failed to watch events: %s", err)
 		}
 	} else {
@@ -372,7 +371,7 @@ func (r *VaultStaticSecretReconciler) handleDeletion(ctx context.Context, o clie
 	return nil
 }
 
-func (r *VaultStaticSecretReconciler) ensureEventWatcher(ctx context.Context, o *secretsv1beta1.VaultStaticSecret, c vault.Client) error {
+func (r *VaultStaticSecretReconciler) ensureEventWatcher(ctx context.Context, o *secretsv1beta1.VaultStaticSecret, c vault.Client, eventPaths []string) error {
 	logger := log.FromContext(ctx).WithName("ensureEventWatcher")
 	name := client.ObjectKeyFromObject(o)
 
@@ -398,14 +397,15 @@ func (r *VaultStaticSecretReconciler) ensureEventWatcher(ctx context.Context, o 
 		// This is a safety net in case OnStop callback didn't run or there was a race condition
 		if c.IsWebSocketHealthy(vssEventType) {
 			// WebSocket is healthy, check if metadata matches
-			if meta.LastGeneration == o.GetGeneration() && meta.LastClientID == c.ID() {
+			if meta.LastGeneration == o.GetGeneration() && meta.LastClientID == c.ID() &&
+				slices.Equal(meta.LastPaths, eventPaths) {
 				// The subscription is active, and if the VSS object has not been updated,
 				// and the client ID is the same, just return
 				logger.V(consts.LogLevelDebug).Info("Event subscription already active",
 					"namespace", o.Namespace, "name", o.Name)
 				return nil
 			}
-			// The subscription exists but metadata or vault client has changed, unsubscribe first
+			// The subscription exists but metadata, vault client, or paths have changed, unsubscribe first
 			logger.V(consts.LogLevelDebug).Info("Unsubscribing due to metadata or client change",
 				"namespace", o.Namespace, "name", o.Name)
 			r.unWatchEvents(o, c, ctx)
@@ -418,37 +418,46 @@ func (r *VaultStaticSecretReconciler) ensureEventWatcher(ctx context.Context, o 
 		}
 	}
 
-	// Build the vault path for subscription
-	vaultPath := buildVaultEventPath(o)
+	// Subscribe to the events of each path using the vault client
+	for i, vaultPath := range eventPaths {
+		subscriber := &vault.Subscriber{
+			ResourceKey:       name,
+			VaultNS:           o.Spec.Namespace,
+			VaultPath:         vaultPath,
+			ResourceType:      vault.ResourceTypeVaultStaticSecret,
+			ReconcileCh:       r.SourceCh,
+			PendingVaultIndex: &r.pendingVaultIndex,
+			// OnStop callback cleans up registry when WebSocket dies
+			OnStop: onStop,
+			NewObject: func() client.Object {
+				return &secretsv1beta1.VaultStaticSecret{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: name.Namespace,
+						Name:      name.Name,
+					},
+				}
+			},
+		}
 
-	// Subscribe to events using the vault client
-	subscriber := &vault.Subscriber{
-		ResourceKey:       name,
-		VaultNS:           o.Spec.Namespace,
-		VaultPath:         vaultPath,
-		ResourceType:      vault.ResourceTypeVaultStaticSecret,
-		ReconcileCh:       r.SourceCh,
-		PendingVaultIndex: &r.pendingVaultIndex,
-		// OnStop callback cleans up registry when WebSocket dies
-		OnStop: onStop,
-		NewObject: func() client.Object {
-			return &secretsv1beta1.VaultStaticSecret{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: name.Namespace,
-					Name:      name.Name,
-				},
+		if err := c.SubscribeToEvents(ctx, vssEventType, subscriber); err != nil {
+			if i > 0 {
+				// keep track of the paths that were subscribed to, so that they are cleaned
+				// up on the next attempt.
+				r.eventWatcherRegistry.Register(name, &eventWatcherMeta{
+					LastClientID:   c.ID(),
+					LastGeneration: o.GetGeneration(),
+					LastPaths:      slices.Clone(eventPaths[:i]),
+				})
 			}
-		},
-	}
-
-	if err := c.SubscribeToEvents(ctx, vssEventType, subscriber); err != nil {
-		return fmt.Errorf("failed to subscribe to events: %w", err)
+			return fmt.Errorf("failed to subscribe to events for path %q: %w", vaultPath, err)
+		}
 	}
 
 	// Update registry with new metadata
 	updatedMeta := &eventWatcherMeta{
 		LastClientID:   c.ID(),
 		LastGeneration: o.GetGeneration(),
+		LastPaths:      eventPaths,
 	}
 	r.eventWatcherRegistry.Register(name, updatedMeta)
 
@@ -461,33 +470,27 @@ func (r *VaultStaticSecretReconciler) ensureEventWatcher(ctx context.Context, o 
 // unWatchEvents unsubscribes the VSS from events and removes it from the registry
 func (r *VaultStaticSecretReconciler) unWatchEvents(o *secretsv1beta1.VaultStaticSecret, c vault.Client, ctx context.Context) {
 	name := client.ObjectKeyFromObject(o)
-	_, ok := r.eventWatcherRegistry.Get(name)
+	meta, ok := r.eventWatcherRegistry.Get(name)
 	if !ok {
 		return
 	}
 
-	vaultPath := buildVaultEventPath(o)
-	pathKey := vault.SubscriptionKey{
-		VaultNamespace: o.Spec.Namespace,
-		VaultPath:      vaultPath,
-	}
+	// always unsubscribe from the paths that were subscribed to, they can differ
+	// from those of the current spec.
+	for _, vaultPath := range meta.LastPaths {
+		pathKey := vault.SubscriptionKey{
+			VaultNamespace: o.Spec.Namespace,
+			VaultPath:      vaultPath,
+		}
 
-	if err := c.UnsubscribeFromEvents(ctx, vault.EventTypeKV, pathKey, name.String()); err != nil {
-		log.FromContext(ctx).V(consts.LogLevelDebug).Info(
-			"Failed to unsubscribe from events (may already be cleaned up)",
-			"namespace", o.Namespace, "name", o.Name, "error", err)
+		if err := c.UnsubscribeFromEvents(ctx, vault.EventTypeKV, pathKey, name.String()); err != nil {
+			log.FromContext(ctx).V(consts.LogLevelDebug).Info(
+				"Failed to unsubscribe from events (may already be cleaned up)",
+				"namespace", o.Namespace, "name", o.Name, "path", vaultPath, "error", err)
+		}
 	}
 
 	r.eventWatcherRegistry.Delete(name)
-}
-
-// buildVaultEventPath constructs the Vault event path for a VaultStaticSecret.
-// For KV v2, Vault emits events with the API path including /data/.
-func buildVaultEventPath(o *secretsv1beta1.VaultStaticSecret) string {
-	if o.Spec.Type == consts.KVSecretTypeV2 {
-		return strings.Join([]string{o.Spec.Mount, "data", o.Spec.Path}, "/")
-	}
-	return strings.Join([]string{o.Spec.Mount, o.Spec.Path}, "/")
 }
 
 func (r *VaultStaticSecretReconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {

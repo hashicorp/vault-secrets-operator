@@ -497,7 +497,7 @@ func Test_VSS_ensureEventWatcher_FreshSubscribe(t *testing.T) {
 	key := client.ObjectKeyFromObject(o)
 
 	m := &mockVSSClient{} // webSocket == nil; no registry entry
-	err := r.ensureEventWatcher(context.Background(), o, m)
+	err := r.ensureEventWatcher(context.Background(), o, m, vaultEventPaths(o.Spec, []string{o.Spec.Path}))
 
 	require.NoError(t, err)
 	require.Contains(t, m.subscribed, vault.EventTypeKV, "must subscribe to KV events on first call")
@@ -538,11 +538,12 @@ func Test_VSS_ensureEventWatcher_OrphanedEntry_NilWebSocket(t *testing.T) {
 	r.eventWatcherRegistry.Register(key, &eventWatcherMeta{
 		LastClientID:   "test-vss-client",
 		LastGeneration: 1,
+		LastPaths:      []string{"secret/app/config"},
 	})
 
 	// IsWebSocketHealthy returns false — simulates operator restart with no live WebSocket.
 	m := &mockVSSClient{webSocketHealthy: false}
-	err := r.ensureEventWatcher(context.Background(), o, m)
+	err := r.ensureEventWatcher(context.Background(), o, m, vaultEventPaths(o.Spec, []string{o.Spec.Path}))
 
 	require.NoError(t, err)
 	assert.Contains(t, m.subscribed, vault.EventTypeKV,
@@ -588,7 +589,7 @@ func Test_VSS_ensureEventWatcher_OnStop_CleansRegistry(t *testing.T) {
 		},
 	}
 
-	err := r.ensureEventWatcher(context.Background(), o, m)
+	err := r.ensureEventWatcher(context.Background(), o, m, vaultEventPaths(o.Spec, []string{o.Spec.Path}))
 	require.NoError(t, err)
 
 	_, ok := r.eventWatcherRegistry.Get(key)
@@ -625,6 +626,7 @@ func Test_VSS_unWatchEvents_UnsubscribesAndClearsRegistry(t *testing.T) {
 	r.eventWatcherRegistry.Register(key, &eventWatcherMeta{
 		LastClientID:   "test-vss-client",
 		LastGeneration: 1,
+		LastPaths:      []string{"secret/app/config"},
 	})
 
 	m := &mockVSSClient{}
@@ -686,6 +688,7 @@ func Test_VSS_unWatchEvents_UnsubscribeError(t *testing.T) {
 	r.eventWatcherRegistry.Register(key, &eventWatcherMeta{
 		LastClientID:   "test-vss-client",
 		LastGeneration: 1,
+		LastPaths:      []string{"secret/app/config"},
 	})
 
 	m := &mockVSSClient{unsubscribeErr: fmt.Errorf("websocket already closed")}
@@ -725,7 +728,7 @@ func Test_VSS_ensureEventWatcher_SubscribeError(t *testing.T) {
 	key := client.ObjectKeyFromObject(o)
 
 	m := &mockVSSClient{subscribeErr: fmt.Errorf("websocket dial: connection refused")}
-	err := r.ensureEventWatcher(context.Background(), o, m)
+	err := r.ensureEventWatcher(context.Background(), o, m, vaultEventPaths(o.Spec, []string{o.Spec.Path}))
 
 	require.Error(t, err, "must propagate SubscribeToEvents error to caller")
 	assert.Contains(t, err.Error(), "connection refused")
